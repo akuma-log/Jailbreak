@@ -1,0 +1,105 @@
+================================================================================
+ FLUTTER SSL BYPASS — RUN COMMANDS  (HTTP Toolkit frida scripts, used with Burp)
+ Target dir: targets/sumahotool/flutterbypass/
+================================================================================
+
+--------------------------------------------------------------------------------
+STEP 0 — ONE-TIME EDIT of config.js  (nothing works until you do this)
+--------------------------------------------------------------------------------
+Open config.js and set THREE things:
+
+  1. CERT_PEM   -> paste your Burp CA in PEM format (see STEP 1 to export it)
+  2. PROXY_HOST -> '127.0.0.1'   (correct when using the adb reverse tunnel below)
+                   OR your laptop LAN IP (e.g. '192.168.1.50') if going over WiFi
+  3. PROXY_PORT -> your Burp proxy port (e.g. 8080)
+
+  Optional: DEBUG_MODE = true    (line ~25 — turns on verbose "Manually
+            intercepting tcp connection..." logging so you can confirm redirect)
+
+--------------------------------------------------------------------------------
+STEP 1 — Export Burp CA as PEM (Burp gives DER; convert it)
+--------------------------------------------------------------------------------
+  # In Burp: Proxy > Proxy settings > Import/export CA certificate
+  #   -> Export "Certificate in DER format" -> save as burp.der
+  openssl x509 -inform DER -in burp.der -out burp.pem
+  # then paste the contents of burp.pem into CERT_PEM in config.js
+
+--------------------------------------------------------------------------------
+STEP 2 — Device prep (Pixel 6a, rooted)
+--------------------------------------------------------------------------------
+  adb devices                       # confirm device is connected
+  adb reverse tcp:8080 tcp:8080     # device 127.0.0.1:8080 -> Burp on laptop
+                                    # (match the port to PROXY_PORT above)
+
+  # frida-server must be running on the device as root:
+  adb shell "su -c '/data/local/tmp/frida-server &'"
+  frida-ps -U | head               # verify frida sees the device
+
+--------------------------------------------------------------------------------
+STEP 3 — Find the app package name
+--------------------------------------------------------------------------------
+  frida-ps -Uai                    # list installed apps + package ids
+  # note the package, e.g. com.target.flutterapp
+
+--------------------------------------------------------------------------------
+STEP 4 — RUN THE BYPASS  (spawn the app with all hooks)  <-- MAIN COMMAND
+--------------------------------------------------------------------------------
+  cd /home/kali/Desktop/claude/.claude/targets/sumahotool/flutterbypass
+
+  frida -U -f com.target.flutterapp --no-pause \
+    -l config.js \
+    -l native-connect-hook.js \
+    -l native-tls-hook.js \
+    -l android/android-system-certificate-injection.js \
+    -l android/android-certificate-unpinning.js \
+    -l android/android-certificate-unpinning-fallback.js \
+    -l android/android-disable-flutter-certificate-pinning.js \
+    -l android/android-disable-root-detection.js
+
+  # Replace com.target.flutterapp with the real package from STEP 3.
+  # ORDER MATTERS: config.js MUST be first (it defines CERT/PROXY/DEBUG globals).
+  # native-connect-hook.js is the key piece Burp was missing (routes Flutter
+  # traffic that ignores the proxy).
+
+--------------------------------------------------------------------------------
+STEP 5 — Burp setting (REQUIRED for the connect() redirect to parse)
+--------------------------------------------------------------------------------
+  Burp > Proxy > Proxy settings > edit your listener > Request handling tab
+    -> tick "Support invisible proxying"
+  Without this, redirected non-proxy-aware connections won't be parsed.
+
+================================================================================
+ MINIMAL VARIANT (Flutter-only, if root-detect/other hooks cause crashes)
+================================================================================
+  frida -U -f com.target.flutterapp --no-pause \
+    -l config.js \
+    -l native-connect-hook.js \
+    -l android/android-disable-flutter-certificate-pinning.js
+
+================================================================================
+ ATTACH instead of SPAWN (app already running — less reliable, misses early TLS)
+================================================================================
+  frida -U -n "App Name" \
+    -l config.js -l native-connect-hook.js \
+    -l android/android-disable-flutter-certificate-pinning.js
+
+================================================================================
+ TROUBLESHOOTING
+================================================================================
+ - See NO traffic in Burp:
+     * did you tick "Support invisible proxying"? (STEP 5)
+     * is PROXY_HOST/PORT in config.js correct + adb reverse set?  (STEP 0/2)
+     * set DEBUG_MODE=true and look for "Manually intercepting tcp connection"
+ - See connections but TLS handshake fails / cert errors:
+     * Burp CA not trusted natively. Flutter uses the SYSTEM store, not user
+       certs. Either keep the Flutter unpinning script loaded, OR install Burp
+       CA as a SYSTEM cert (Magisk cert module) so Flutter trusts it organically.
+ - App crashes on launch:
+     * drop android-disable-root-detection.js, or use the MINIMAL VARIANT.
+ - Only partial traffic (some requests missing):
+     * app may use HTTP/3/QUIC. config.js BLOCK_HTTP3=true forces TCP fallback
+       (already default). Keep it true.
+ - "Failed to find any match for ..." in Flutter script:
+     * your app's Flutter version is newer than the bundled signatures.
+       Re-pull from: https://github.com/httptoolkit/frida-interception-and-unpinning
+================================================================================
